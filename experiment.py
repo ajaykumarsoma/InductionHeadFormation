@@ -108,3 +108,68 @@ class CausalSelfAttn(nn.Module):
         B, T, C = x.shape
         q, k, v = self.qkv(x).split(C, dim=-1)
         def sh(t): return t.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        q, k, v = sh(q), sh(k), sh(v)
+        att = (q @ k.transpose(-2,-1)) * (self.head_dim ** -0.5)
+        att = att.masked_fill(
+            torch.triu(torch.ones(T, T, device=x.device), diagonal=1).bool(), -1e9)
+        att = F.softmax(att, dim=-1)
+        out = (att @ v).transpose(1, 2).reshape(B, T, C)
+        if return_attn:
+            return self.proj(out), att.detach()
+        return self.proj(out)
+
+class Block(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.ln1  = nn.LayerNorm(D_MODEL)
+        self.attn = CausalSelfAttn()
+        self.ln2  = nn.LayerNorm(D_MODEL)
+        self.ffn  = nn.Sequential(
+            nn.Linear(D_MODEL, D_FF), nn.GELU(), nn.Linear(D_FF, D_MODEL))
+    def forward(self, x, return_attn=False):
+        if return_attn:
+            attn_out, att = self.attn(self.ln1(x), return_attn=True)
+            x = x + attn_out
+            return x + self.ffn(self.ln2(x)), att
+        x = x + self.attn(self.ln1(x))
+        return x + self.ffn(self.ln2(x))
+
+class TinyTransformer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.tok_emb = nn.Embedding(VOCAB, D_MODEL)
+        self.pos_emb = nn.Embedding(CONTEXT, D_MODEL)
+        self.blocks  = nn.ModuleList([Block() for _ in range(N_LAYERS)])
+        self.ln_f    = nn.LayerNorm(D_MODEL)
+        self.head    = nn.Linear(D_MODEL, VOCAB, bias=False)
+
+    def forward(self, x):
+        B, T = x.shape
+        h = self.tok_emb(x) + self.pos_emb(torch.arange(T))
+        for blk in self.blocks:
+            h = blk(h)
+        return self.head(self.ln_f(h))
+
+    def get_attn_patterns(self, x):
+        B, T = x.shape
+        h = self.tok_emb(x) + self.pos_emb(torch.arange(T))
+        attn_patterns = []
+        for blk in self.blocks:
+            h, att = blk(h, return_attn=True)
+            attn_patterns.append(att)   # (B, n_heads, T, T)
+        return attn_patterns
+
+model = TinyTransformer()
+n_params = sum(p.numel() for p in model.parameters())
+print(f"  Params : {n_params:,}\n")
+
+# ── Probing functions ─────────────────────────────────────────────────────────
+def make_repeated_batch():
+    """[rand_32 | same_32] — induction head should predict same_32 given rand_32."""
+    first_half = torch.randint(VOCAB, (N_PROBE_BATCH, SEQ_HALF))
+    seq = torch.cat([first_half, first_half], dim=1)   # (B, 64)
+    return seq
+
+def induction_score(model):
+    """
+    Mean attention weight at the look-back diagonal in L1.
