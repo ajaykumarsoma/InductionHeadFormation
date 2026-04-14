@@ -228,3 +228,53 @@ def icl_ratio(model):
     return ratio
 
 # ── Training loop ─────────────────────────────────────────────────────────────
+opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=0.01)
+
+history = {
+    "step": [], "train_loss": [],
+    "ind_score_h0": [], "ind_score_h1": [],
+    "prev_score_h0": [], "prev_score_h1": [],
+    "icl_ratio": [],
+}
+
+print("Training...\n")
+t0 = time.time()
+transition_step = None
+
+for step in range(1, N_STEPS + 1):
+    x, y = training_batch()
+    logits = model(x)
+    loss   = F.cross_entropy(logits.reshape(-1, VOCAB), y.reshape(-1))
+    opt.zero_grad(); loss.backward(); opt.step()
+
+    if step % PROBE_EVERY == 0:
+        ind  = induction_score(model)     # [score_h0, score_h1]
+        prev = prev_token_score(model)    # [score_h0, score_h1]
+        icl  = icl_ratio(model)
+
+        history["step"].append(step)
+        history["train_loss"].append(loss.item())
+        history["ind_score_h0"].append(ind[0])
+        history["ind_score_h1"].append(ind[1])
+        history["prev_score_h0"].append(prev[0])
+        history["prev_score_h1"].append(prev[1])
+        history["icl_ratio"].append(icl)
+
+        max_ind = max(ind)
+        if transition_step is None and max_ind > 0.3:
+            transition_step = step
+            print(f"  *** INDUCTION HEAD FORMED at step {step} "
+                  f"(max_ind={max_ind:.3f}) ***")
+
+        if step % (PROBE_EVERY * 5) == 0:
+            print(f"  step {step:5d} | loss={loss.item():.3f} | "
+                  f"ind=[{ind[0]:.3f},{ind[1]:.3f}] | "
+                  f"prev=[{prev[0]:.3f},{prev[1]:.3f}] | "
+                  f"icl_ratio={icl:.3f}  [{time.time()-t0:.0f}s]")
+
+print(f"\n  Done in {time.time()-t0:.1f}s")
+print(f"  Transition step : {transition_step if transition_step else 'not reached'}")
+print(f"  Final ind scores: L1H0={history['ind_score_h0'][-1]:.3f}  "
+      f"L1H1={history['ind_score_h1'][-1]:.3f}")
+print(f"  Final ICL ratio : {history['icl_ratio'][-1]:.3f}  "
+      f"(>1 means model exploits repetition)")
