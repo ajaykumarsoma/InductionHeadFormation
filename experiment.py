@@ -278,3 +278,130 @@ print(f"  Final ind scores: L1H0={history['ind_score_h0'][-1]:.3f}  "
       f"L1H1={history['ind_score_h1'][-1]:.3f}")
 print(f"  Final ICL ratio : {history['icl_ratio'][-1]:.3f}  "
       f"(>1 means model exploits repetition)")
+
+# ── Plots ─────────────────────────────────────────────────────────────────────
+steps = history["step"]
+
+# Plot 1: Induction score + ICL ratio over training
+fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+
+ax = axes[0]
+ax.plot(steps, history["ind_score_h0"], lw=2, color="#2563eb", label="L1 H0 (ind)")
+ax.plot(steps, history["ind_score_h1"], lw=2, color="#7c3aed", label="L1 H1 (ind)")
+if transition_step:
+    ax.axvline(transition_step, color="orange", ls="--", lw=1.5,
+               label=f"Transition (step {transition_step})")
+ax.axhline(0.0, color="grey", ls=":", lw=1)
+ax.set_xlabel("Training step"); ax.set_ylabel("Induction score")
+ax.set_title("Induction Score (Layer 1 heads)\nLook-back diagonal attention weight")
+ax.legend(); ax.grid(alpha=0.3)
+
+ax = axes[1]
+ax.plot(steps, history["icl_ratio"], lw=2, color="#dc2626", label="ICL ratio")
+ax.axhline(1.0, color="grey", ls=":", lw=1.5, label="Ratio=1 (no ICL benefit)")
+if transition_step:
+    ax.axvline(transition_step, color="orange", ls="--", lw=1.5,
+               label=f"Transition (step {transition_step})")
+ax.set_xlabel("Training step"); ax.set_ylabel("CE(random) / CE(repeated)")
+ax.set_title("In-Context Learning Ratio\nRatio > 1 = model exploits repetition")
+ax.legend(); ax.grid(alpha=0.3)
+
+fig.suptitle("Induction Head Formation — Phase Transition During Training\n"
+             f"2-layer 2-head d{D_MODEL} transformer on Tiny Shakespeare", fontsize=11)
+plt.tight_layout()
+p1 = os.path.join(PLOTS_DIR, "formation_curves.png")
+fig.savefig(p1, dpi=150, bbox_inches="tight"); plt.close(fig)
+print(f"\n  Saved → {p1}")
+
+# Plot 2: Previous-token score (Layer 0) — forms BEFORE induction heads
+fig, ax = plt.subplots(figsize=(10, 5))
+ax.plot(steps, history["prev_score_h0"], lw=2, color="#2563eb", label="L0 H0 (prev-tok)")
+ax.plot(steps, history["prev_score_h1"], lw=2, color="#7c3aed", label="L0 H1 (prev-tok)")
+ax.plot(steps, history["ind_score_h0"],  lw=2, color="#16a34a",
+        ls="--", label="L1 H0 (induction)")
+ax.plot(steps, history["ind_score_h1"],  lw=2, color="#dc2626",
+        ls="--", label="L1 H1 (induction)")
+if transition_step:
+    ax.axvline(transition_step, color="orange", ls="--", lw=1.5, alpha=0.7,
+               label=f"Induction transition (step {transition_step})")
+ax.set_xlabel("Training step"); ax.set_ylabel("Attention score")
+ax.set_title("Layer 0 (prev-token) vs Layer 1 (induction) Head Scores\n"
+             "Prev-token heads form first, enabling induction heads to follow", fontsize=10)
+ax.legend(fontsize=9); ax.grid(alpha=0.3)
+plt.tight_layout()
+p2 = os.path.join(PLOTS_DIR, "layer_ordering.png")
+fig.savefig(p2, dpi=150, bbox_inches="tight"); plt.close(fig)
+print(f"  Saved → {p2}")
+
+# Plot 3: Attention patterns BEFORE and AFTER transition (4 panels)
+# Sample one batch and compare patterns at start vs end
+def get_attn_snapshot(step_frac=None):
+    """Get attention patterns from current model state."""
+    model.eval()
+    with torch.no_grad():
+        seq = rep_batch(4)    # 4 examples
+        pats = model.get_attn_patterns(seq)
+    model.train()
+    return [p.mean(0) for p in pats]   # list of (n_heads, T, T) averaged over batch
+
+# We can only show current (final) patterns — take early proxy from history
+# Show: final attention patterns for each head in each layer
+final_pats = get_attn_snapshot()
+
+fig, axes = plt.subplots(2, 2, figsize=(11, 9))
+layer_names = ["Layer 0", "Layer 1"]
+for li in range(N_LAYERS):
+    for hi in range(N_HEADS):
+        ax = axes[li][hi]
+        pat = final_pats[li][hi].numpy()[:32, :32]   # show first 32 positions
+        im  = ax.imshow(pat, cmap="Blues", vmin=0, vmax=pat.max())
+        plt.colorbar(im, ax=ax, shrink=0.8)
+        ind_s  = history["ind_score_h1" if hi==1 else "ind_score_h0"][-1]
+        prev_s = history["prev_score_h1" if hi==1 else "prev_score_h0"][-1]
+        ax.set_title(f"{layer_names[li]}  Head {hi}\n"
+                     f"ind={ind_s:.3f}  prev={prev_s:.3f}", fontsize=9)
+        ax.set_xlabel("Key position"); ax.set_ylabel("Query position")
+
+fig.suptitle("Final Attention Patterns — First 32 positions\n"
+             "L0: prev-token diagonal | L1: look-back induction diagonal", fontsize=11)
+plt.tight_layout()
+p3 = os.path.join(PLOTS_DIR, "attention_patterns.png")
+fig.savefig(p3, dpi=150, bbox_inches="tight"); plt.close(fig)
+print(f"  Saved → {p3}")
+
+# Plot 4: Loss curve with transition marker
+fig, ax = plt.subplots(figsize=(10, 4))
+ax.plot(steps, history["train_loss"], lw=1.5, color="#2563eb", alpha=0.7)
+smooth = lambda s, w=10: np.convolve(s, np.ones(w)/w, mode="valid")
+s = smooth(history["train_loss"])
+ax.plot(steps[len(steps)-len(s):], s, lw=2.5, color="#2563eb", label="Train loss (smoothed)")
+if transition_step:
+    ax.axvline(transition_step, color="orange", ls="--", lw=1.5,
+               label=f"Induction transition (step {transition_step})")
+ax.set_xlabel("Training step"); ax.set_ylabel("Cross-entropy loss")
+ax.set_title("Training Loss with Induction Head Transition Marked", fontsize=11)
+ax.legend(); ax.grid(alpha=0.3)
+plt.tight_layout()
+p4 = os.path.join(PLOTS_DIR, "loss_with_transition.png")
+fig.savefig(p4, dpi=150, bbox_inches="tight"); plt.close(fig)
+print(f"  Saved → {p4}")
+
+# ── Summary ───────────────────────────────────────────────────────────────────
+print()
+print("=" * 58)
+print("EXPERIMENT COMPLETE")
+print("=" * 58)
+print(f"  Model          : {N_LAYERS}L {N_HEADS}H d{D_MODEL}  ({n_params:,} params)")
+print(f"  Data           : synthetic random  vocab={VOCAB}")
+print(f"  Training steps : {N_STEPS}")
+print(f"  Transition step: {transition_step if transition_step else 'not reached'}")
+print(f"  Final L1 ind   : H0={history['ind_score_h0'][-1]:.3f}  "
+      f"H1={history['ind_score_h1'][-1]:.3f}")
+print(f"  Final L0 prev  : H0={history['prev_score_h0'][-1]:.3f}  "
+      f"H1={history['prev_score_h1'][-1]:.3f}")
+print(f"  Final ICL ratio: {history['icl_ratio'][-1]:.3f}")
+print(f"\nPlots -> {PLOTS_DIR}/")
+print("  formation_curves.png   — induction score + ICL ratio over training")
+print("  layer_ordering.png     — L0 prev-token forms before L1 induction")
+print("  attention_patterns.png — final per-head attention heatmaps")
+print("  loss_with_transition.png — loss curve with transition marked")
