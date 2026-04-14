@@ -173,3 +173,58 @@ def make_repeated_batch():
 def induction_score(model):
     """
     Mean attention weight at the look-back diagonal in L1.
+    Position t in the second half attends to position t - SEQ_HALF + 1.
+    (that is the position just AFTER the first occurrence of the token
+    before the current one — exactly what an induction head does)
+    """
+    model.eval()
+    with torch.no_grad():
+        seq = rep_batch(N_PROBE)   # (B, 64)
+        attn = model.get_attn_patterns(seq)   # list of (B, 2, 64, 64)
+        l1_attn = attn[1]   # (B, 2, T, T)  — layer 1 heads
+        scores = []
+        for h in range(N_HEADS):
+            head_attn = l1_attn[:, h, :, :]   # (B, T, T)
+            # look-back diagonal: query q attends to key q - SEQ_HALF + 1
+            diag_weights = []
+            for t in range(SEQ_HALF, CONTEXT):
+                k = t - SEQ_HALF      # query at t attends to key at t-SEQ_HALF
+                if 0 <= k < CONTEXT:
+                    diag_weights.append(head_attn[:, t, k].mean().item())
+            scores.append(np.mean(diag_weights) if diag_weights else 0.0)
+    model.train()
+    return scores   # list of N_HEADS scores
+
+def prev_token_score(model):
+    """Mean attention weight on position t-1 for layer 0 heads."""
+    model.eval()
+    with torch.no_grad():
+        x = torch.randint(VOCAB, (N_PROBE, CONTEXT))   # full-length sequences
+        attn = model.get_attn_patterns(x)
+        l0_attn = attn[0]   # (B, 2, T, T)
+        T = x.shape[1]
+        scores = []
+        for h in range(N_HEADS):
+            head_attn = l0_attn[:, h, :, :]   # (B, T, T)
+            diag = [head_attn[:, t, t-1].mean().item()
+                    for t in range(1, T)]
+            scores.append(np.mean(diag))
+    model.train()
+    return scores
+
+def icl_ratio(model):
+    """CE loss on random sequences / CE loss on repeated sequences.
+    Ratio > 1 means the model predicts repeated sequences better."""
+    model.eval()
+    with torch.no_grad():
+        rand_seq = torch.randint(VOCAB, (N_PROBE, CONTEXT))
+        rep_seq  = rep_batch()
+        def ce(seq):
+            logits = model(seq[:, :-1])
+            return F.cross_entropy(
+                logits.reshape(-1, VOCAB), seq[:, 1:].reshape(-1)).item()
+        ratio = ce(rand_seq) / (ce(rep_seq) + 1e-8)
+    model.train()
+    return ratio
+
+# ── Training loop ─────────────────────────────────────────────────────────────
