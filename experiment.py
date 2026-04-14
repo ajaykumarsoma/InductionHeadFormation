@@ -68,3 +68,43 @@ N_PROBE     = 32     # batch size for probe measurements
 # Mixed training: 50 % pure random + 50 % explicitly repeated sequences.
 # The repeated-sequence half provides a strong, low-noise gradient signal
 # for induction head formation; the random half prevents trivial copying.
+def rand_batch():
+    x = torch.randint(VOCAB, (BATCH, CONTEXT))
+    return x[:, :-1], x[:, 1:]
+
+def rep_batch(n=N_PROBE):
+    """[rand_32 | same_32] — induction head should predict second half."""
+    half = torch.randint(VOCAB, (n, SEQ_HALF))
+    return torch.cat([half, half], dim=1)   # (n, 64)
+
+def training_batch():
+    """50 % random, 50 % repeated."""
+    half_b = BATCH // 2
+    rx = torch.randint(VOCAB, (half_b, CONTEXT))
+    rh = torch.randint(VOCAB, (half_b, SEQ_HALF))
+    rep = torch.cat([rh, rh], dim=1)
+    x = torch.cat([rx, rep], dim=0)
+    idx = torch.randperm(x.shape[0])
+    x = x[idx]
+    return x[:, :-1], x[:, 1:]
+
+print("=" * 58)
+print("Induction Head Formation — Phase Transition Study")
+print("=" * 58)
+print(f"  Data   : synthetic random  |  vocab={VOCAB}")
+print(f"  Model  : {N_LAYERS}L {N_HEADS}H d{D_MODEL}  context={CONTEXT}")
+print(f"  Device : {DEVICE}  |  steps={N_STEPS}  probe_every={PROBE_EVERY}")
+
+# ── Model ─────────────────────────────────────────────────────────────────────
+class CausalSelfAttn(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.qkv  = nn.Linear(D_MODEL, 3 * D_MODEL, bias=False)
+        self.proj = nn.Linear(D_MODEL, D_MODEL, bias=False)
+        self.n_heads = N_HEADS
+        self.head_dim = D_MODEL // N_HEADS
+
+    def forward(self, x, return_attn=False):
+        B, T, C = x.shape
+        q, k, v = self.qkv(x).split(C, dim=-1)
+        def sh(t): return t.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
